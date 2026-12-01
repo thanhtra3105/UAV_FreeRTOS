@@ -161,7 +161,9 @@ void nrf24_set_payload_size(nrf24_t *n, uint8_t pipe, uint8_t size)
 
 void nrf24_start_listening(nrf24_t *n)
 {
-    write_reg(n, REG_CONFIG, read_reg(n, REG_CONFIG) | (1 << BIT_PRIM_RX) | (1 << BIT_PWR_UP));
+    /* Che MASK_TX_DS (bit 5) và MASK_MAX_RT (bit 4) khi ở RX mode để IRQ chỉ báo RX_DR */
+    uint8_t cfg = read_reg(n, REG_CONFIG) | (1 << BIT_PRIM_RX) | (1 << BIT_PWR_UP) | (1 << 5) | (1 << 4);
+    write_reg(n, REG_CONFIG, cfg);
     write_reg(n, REG_STATUS, 0x70);
     gpio_set_level(n->ce, 1);
     esp_rom_delay_us(150);                   /* Tstby2a = 130us */
@@ -170,7 +172,8 @@ void nrf24_start_listening(nrf24_t *n)
 void nrf24_stop_listening(nrf24_t *n)
 {
     gpio_set_level(n->ce, 0);
-    write_reg(n, REG_CONFIG, read_reg(n, REG_CONFIG) & ~(1 << BIT_PRIM_RX));
+    uint8_t cfg = read_reg(n, REG_CONFIG) & ~((1 << BIT_PRIM_RX) | (1 << 5) | (1 << 4));
+    write_reg(n, REG_CONFIG, cfg);
     esp_rom_delay_us(200);
 }
 
@@ -195,7 +198,7 @@ void nrf24_read(nrf24_t *n, uint8_t *buf, uint8_t len)
 {
     if (len > 32) len = 32;
     xfer(n, R_RX_PAYLOAD, NULL, buf, len);
-    write_reg(n, REG_STATUS, 1 << BIT_RX_DR);
+    write_reg(n, REG_STATUS, (1 << BIT_RX_DR) | (1 << BIT_TX_DS) | (1 << BIT_MAX_RT));
 }
 
 void nrf24_write_ack_payload(nrf24_t *n, uint8_t pipe, const uint8_t *buf, uint8_t len)

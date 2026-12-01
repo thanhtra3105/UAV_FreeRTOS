@@ -23,9 +23,7 @@
 #define PIN_MOTOR3 GPIO_NUM_1
 #define PIN_MOTOR4 GPIO_NUM_0
 
-/* ---- Tùy chọn: Chân IRQ nRF24L01 & LED báo trạng thái ----
+/* ---- Tùy chọn: Chân IRQ nRF24L01 ----
  * Đặt GPIO_NUM_NC nếu chưa nối dây phần cứng.
- * Nếu nối IRQ của nRF24L01 (ví dụ GPIO_NUM_21), ISR sẽ đánh thức nrf_task tức
- * thì. */
+ * Nếu nối IRQ của nRF24L01 (ví dụ GPIO_NUM_20/21), ISR sẽ đánh thức nrf_task tức thì. */
 #define PIN_NRF_IRQ GPIO_NUM_9
-#define PIN_STATUS_LED GPIO_NUM_NC
