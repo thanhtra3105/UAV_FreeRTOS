@@ -83,11 +83,11 @@ _Static_assert(sizeof(telem_packet_t) == 32,
 
 /* Dải giá trị gửi từ tay cầm:
  * - trucX/Y/Z: 0..100 (tâm 50)
- * - chinhtocdoquat: 1000..2000 */
+ * - chinhtocdoquat: 1000..1800 (map sang 1000..2000 us) */
 #define RC_STICK_MIN 0.0f
 #define RC_STICK_MAX 100.0f
 #define RC_THROTTLE_MIN 1000.0f
-#define RC_THROTTLE_MAX 2000.0f
+#define RC_THROTTLE_MAX 1800.0f
 
 typedef struct
 {
@@ -109,6 +109,9 @@ static const uint8_t
 #define MAX_RATE_DPS 400.0f
 #define MAX_YAW_RATE_DPS 200.0f
 #define MAG_CALIB_ON_BOOT 0
+#define ESC_CALIB_ON_BOOT 0 /* Đặt 1 để calib ESC bằng tay cầm (THÁO CÁNH QUẠT!), xong đặt lại 0 */
+// #define ESC_CALIB_ON_BOOT 0 /* Đặt 1 để calib ESC bằng tay cầm (THÁO CÁNH
+// QUẠT!), xong đặt lại 0 */
 
 typedef struct
 {
@@ -262,6 +265,20 @@ static void IRAM_ATTR on_nrf_irq_isr(void *arg)
   portYIELD_FROM_ISR(hp);
 }
 
+static inline float wrap_180(float deg)
+{
+  while (deg > 180.0f)
+    deg -= 360.0f;
+  while (deg < -180.0f)
+    deg += 360.0f;
+  return deg;
+}
+
+static inline float angle_diff(float target, float current)
+{
+  return wrap_180(target - current);
+}
+
 /* ------------------------------------------------------------------ */
 /*  Control task 400Hz (Priority 5 - Cao nhất)                         */
 /* ------------------------------------------------------------------ */
@@ -272,6 +289,12 @@ static void control_task(void *arg)
   bool prev_armed = false;
   uint8_t prev_arm_flag = 0;
   uint8_t telem_div = 0;
+
+  /* Yaw estimation (Gyro + QMC5883 Complementary Filter) */
+  float yaw = 0.0f;
+  float heading_lpf = 0.0f;
+  float target_yaw = 0.0f;
+  bool yaw_mag_init = false;
 
   while (1)
   {
@@ -314,14 +337,42 @@ static void control_task(void *arg)
     g_roll_deg = KalmanAngleRoll;
     g_pitch_deg = KalmanAnglePitch;
 
+    /* ---- Yaw Estimation: Gyro predict + QMC5883 (q_mag) correct ---- */
+    yaw = wrap_180(yaw + imu.gyro.z * dt);
+    qmc5883_data_t mag_d;
+    if (xQueuePeek(q_mag, &mag_d, 0) == pdTRUE && !mag_d.overflow &&
+        (fabsf(mag_d.x) + fabsf(mag_d.y)) > 1e-3f)
+    {
+      float r_rad = KalmanAngleRoll * 0.01745329f;
+      float p_rad = KalmanAnglePitch * 0.01745329f;
+      float cos_r = cosf(r_rad), sin_r = sinf(r_rad);
+      float cos_p = cosf(p_rad), sin_p = sinf(p_rad);
+      float xh = mag_d.x * cos_p + mag_d.y * sin_r * sin_p + mag_d.z * cos_r * sin_p;
+      float yh = mag_d.y * cos_r - mag_d.z * sin_r;
+      float heading = atan2f(-yh, xh) * 57.29578f;
+
+      if (!yaw_mag_init)
+      {
+        heading_lpf = heading;
+        yaw = heading;
+        target_yaw = heading;
+        yaw_mag_init = true;
+      }
+      else
+      {
+        heading_lpf = wrap_180(heading_lpf + 0.1f * angle_diff(heading, heading_lpf));
+        yaw = wrap_180(yaw + 0.01f * angle_diff(heading_lpf, yaw));
+      }
+    }
+
     /* ---- RC + Event Group + Failsafe + Arm ---- */
     EventBits_t status = xEventGroupGetBits(xEvent_Status);
-    rc_stamped_t rc;
+    rc_stamped_t rc = {0};
     bool rc_ok = !(status & BIT_FAILSAFE) && (status & BIT_RC_CONNECTED) &&
                  (xQueuePeek(q_rc, &rc, 0) == pdTRUE) &&
                  ((now - rc.t_us) < RC_TIMEOUT_US);
 
-    float thr = throttle_to_us(rc.pkt.chinhtocdoquat);
+    float thr = rc_ok ? throttle_to_us(rc.pkt.chinhtocdoquat) : MOTOR_US_MIN;
 
     if (!rc_ok)
     {
@@ -383,27 +434,45 @@ static void control_task(void *arg)
 
     if (!armed)
     {
+      target_yaw = yaw;
       motor_pwm_stop_all();
       continue;
     }
 
-    /* ---- Cascade PID ---- */
+    /* ---- Cascade PID (Angle P -> Rate PID cho cả Roll, Pitch, Yaw) ---- */
     float sr = stick_norm(rc.pkt.trucX);
     float sp = stick_norm(rc.pkt.trucY);
     float sy = stick_norm(rc.pkt.trucZ);
 
-    float roll_rate_sp, pitch_rate_sp;
+    float roll_rate_sp, pitch_rate_sp, yaw_rate_sp;
     if (rc.pkt.nut1 == 0)
-    {
+    { /* Angle / Heading-hold mode */
       roll_rate_sp = ANGLE_KP * (sr * MAX_ANGLE_DEG - KalmanAngleRoll);
       pitch_rate_sp = ANGLE_KP * (sp * MAX_ANGLE_DEG - KalmanAnglePitch);
+
+      if (thr > MOTOR_IDLE_US)
+      {
+        if (fabsf(sy) > 0.1f) /* deadzone ~10% (45..55 trên thang 0..100) */
+        {
+          target_yaw = wrap_180(target_yaw + sy * 60.0f * dt);
+        }
+      }
+      else
+      {
+        target_yaw = yaw;
+      }
+      yaw_rate_sp = ANGLE_KP * angle_diff(target_yaw, yaw);
+      if (yaw_rate_sp > MAX_YAW_RATE_DPS)
+        yaw_rate_sp = MAX_YAW_RATE_DPS;
+      if (yaw_rate_sp < -MAX_YAW_RATE_DPS)
+        yaw_rate_sp = -MAX_YAW_RATE_DPS;
     }
     else
-    { /* acro */
+    { /* Acro mode */
       roll_rate_sp = sr * MAX_RATE_DPS;
       pitch_rate_sp = sp * MAX_RATE_DPS;
+      yaw_rate_sp = sy * MAX_YAW_RATE_DPS;
     }
-    float yaw_rate_sp = sy * MAX_YAW_RATE_DPS;
 
     if (thr < MOTOR_IDLE_US + 20)
     { /* throttle thấp: không tích I */
@@ -423,17 +492,32 @@ static void control_task(void *arg)
     m[1] = thr - u_roll + u_pitch + u_yaw; /* rear-right  */
     m[2] = thr + u_roll + u_pitch - u_yaw; /* rear-left   */
     m[3] = thr + u_roll - u_pitch + u_yaw; /* front-left  */
+    // ESP_LOGI(TAG, "MOTOR: %.0f %.0f %.0f %.0f", m[0], m[1], m[2], m[3]);
+    static uint8_t log_cnt = 0;
 
     uint16_t out[MOTOR_COUNT];
     for (int i = 0; i < MOTOR_COUNT; i++)
     {
       if (m[i] < MOTOR_IDLE_US)
-        m[i] = MOTOR_IDLE_US;
+        m[i] = 1000; /* Dừng motor khi throttle < 1050 */
       if (m[i] > MOTOR_US_MAX)
         m[i] = MOTOR_US_MAX;
       out[i] = (uint16_t)m[i];
     }
-    motor_pwm_write_all_us(out);
+    if (thr < MOTOR_IDLE_US)
+    {
+      for (int i = 0; i < MOTOR_COUNT; i++)
+        out[i] = 1000; /* Dừng motor khi throttle < 1050 */
+    }
+    else
+    {
+      motor_pwm_write_all_us(out);
+    }
+    if (++log_cnt >= 40)
+    { /* 400 Hz / 40 = 10 Hz */
+      log_cnt = 0;
+      ESP_LOGI(TAG, "MOTOR: %u %u %u %u", out[0], out[1], out[2], out[3]);
+    }
   }
 }
 
@@ -446,7 +530,8 @@ static void nrf_task(void *arg)
 
   while (1)
   {
-    /* Chờ Binary Semaphore từ ISR IRQ (timeout 50ms dự phòng nếu sót cạnh ngắt) */
+    /* Chờ Binary Semaphore từ ISR IRQ (timeout 50ms dự phòng nếu sót cạnh ngắt)
+     */
     xSemaphoreTake(xSem_NRF_IRQ, pdMS_TO_TICKS(50));
 
     bool got_valid_rc = false;
@@ -544,6 +629,40 @@ static void monitor_task(void *arg)
 }
 
 /* ------------------------------------------------------------------ */
+/*  Calib ESC bằng throttle tay cầm (Passthrough 1000..2000 us)        */
+/* ------------------------------------------------------------------ */
+static void __attribute__((unused)) esc_calibrate_by_rc(void)
+{
+  ESP_LOGW(TAG, "=== CHE DO CALIB ESC BANG TAY CAM (THAO HET CANH QUAT!) ===");
+  ESP_LOGI(TAG, "1. Keo ga tay cam len MAX (2000) -> 2. Cam pin ESC -> nghe "
+                "bip-bip -> 3. Keo ga ve MIN (1000)");
+
+  rc_packet_t pkt = {0};
+  uint16_t cur_us = MOTOR_US_MIN;
+  uint32_t log_div = 0;
+
+  while (1)
+  {
+    while (nrf24_available(&nrf))
+    {
+      nrf24_read(&nrf, (uint8_t *)&pkt, sizeof(rc_packet_t));
+      cur_us = (uint16_t)throttle_to_us(pkt.chinhtocdoquat);
+    }
+
+    uint16_t out[MOTOR_COUNT] = {cur_us, cur_us, cur_us, cur_us};
+    motor_pwm_write_all_us(out);
+
+    if (++log_div >= 100) /* In log mỗi 500 ms */
+    {
+      log_div = 0;
+      ESP_LOGI(TAG, "ESC CALIB PWM = %u us (raw thr = %u)", cur_us,
+               pkt.chinhtocdoquat);
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+/* ------------------------------------------------------------------ */
 void app_main(void)
 {
   i2c_master_bus_handle_t i2c;
@@ -579,13 +698,15 @@ void app_main(void)
   ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_DISABLED));
 
   /* Motor trước, giữ 1000us để ESC arm */
-  const gpio_num_t mpins[MOTOR_COUNT] = {PIN_MOTOR1, PIN_MOTOR2, PIN_MOTOR3, PIN_MOTOR4};
+  const gpio_num_t mpins[MOTOR_COUNT] = {PIN_MOTOR1, PIN_MOTOR2, PIN_MOTOR3,
+                                         PIN_MOTOR4};
   ESP_ERROR_CHECK(motor_pwm_init(mpins));
 
   if (PIN_STATUS_LED != GPIO_NUM_NC)
   {
     gpio_config_t led_cfg = {
-        .pin_bit_mask = (1ULL << (uint32_t)(PIN_STATUS_LED >= 0 ? PIN_STATUS_LED : 0)),
+        .pin_bit_mask =
+            (1ULL << (uint32_t)(PIN_STATUS_LED >= 0 ? PIN_STATUS_LED : 0)),
         .mode = GPIO_MODE_OUTPUT,
     };
     ESP_ERROR_CHECK(gpio_config(&led_cfg));
@@ -597,6 +718,10 @@ void app_main(void)
   nrf24_open_reading_pipe(&nrf, 0, NRF_ADDR);
   nrf24_set_payload_size(&nrf, 0, sizeof(rc_packet_t));
   nrf24_start_listening(&nrf);
+
+#if ESC_CALIB_ON_BOOT
+  esc_calibrate_by_rc();
+#endif
 
   /* Khởi tạo toàn bộ FreeRTOS objects trước khi dùng hoặc start tasks */
   xMutex_SPI = xSemaphoreCreateMutex();
@@ -620,7 +745,8 @@ void app_main(void)
   if (PIN_NRF_IRQ != GPIO_NUM_NC)
   {
     gpio_config_t irq_cfg = {
-        .pin_bit_mask = (1ULL << (uint32_t)(PIN_NRF_IRQ >= 0 ? PIN_NRF_IRQ : 0)),
+        .pin_bit_mask =
+            (1ULL << (uint32_t)(PIN_NRF_IRQ >= 0 ? PIN_NRF_IRQ : 0)),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .intr_type = GPIO_INTR_NEGEDGE,
