@@ -53,6 +53,7 @@ static esp_err_t write_reg(icm20602_t *imu, uint8_t reg, uint8_t val) {
 esp_err_t icm20602_init(icm20602_t *imu, spi_host_device_t host,
                         gpio_num_t cs) {
   imu->gyro_bias = (vec3f_t){0, 0, 0};
+  imu->accel_bias = (vec3f_t){0, 0, 0};
 
   spi_device_interface_config_t dev = {
       .command_bits = 8,
@@ -115,9 +116,9 @@ esp_err_t icm20602_read(icm20602_t *imu) {
   int16_t gy = (int16_t)((b[10] << 8) | b[11]);
   int16_t gz = (int16_t)((b[12] << 8) | b[13]);
 
-  imu->accel.x = ax / ACCEL_LSB_PER_G;
-  imu->accel.y = ay / ACCEL_LSB_PER_G;
-  imu->accel.z = az / ACCEL_LSB_PER_G;
+  imu->accel.x = ax / ACCEL_LSB_PER_G - imu->accel_bias.x;
+  imu->accel.y = ay / ACCEL_LSB_PER_G - imu->accel_bias.y;
+  imu->accel.z = az / ACCEL_LSB_PER_G - imu->accel_bias.z;
 
   imu->gyro.x = gx / GYRO_LSB_PER_DPS - imu->gyro_bias.x;
   imu->gyro.y = gy / GYRO_LSB_PER_DPS - imu->gyro_bias.y;
@@ -127,43 +128,42 @@ esp_err_t icm20602_read(icm20602_t *imu) {
   return ESP_OK;
 }
 
-esp_err_t icm20602_calibrate_gyro(icm20602_t *imu, int samples) {
-  vec3f_t sum = {0, 0, 0};
+esp_err_t icm20602_calibrate(icm20602_t *imu, int samples) {
+  if (!imu || samples <= 0)
+    return ESP_ERR_INVALID_ARG;
+
+  vec3f_t sum_g = {0, 0, 0};
+  vec3f_t sum_a = {0, 0, 0};
   imu->gyro_bias = (vec3f_t){0, 0, 0};
-
-  for (int i = 0; i < samples; i++) {
-    esp_err_t err = icm20602_read(imu);
-    if (err != ESP_OK)
-      return err;
-    sum.x += imu->gyro.x;
-    sum.y += imu->gyro.y;
-    sum.z += imu->gyro.z;
-    vTaskDelay(pdMS_TO_TICKS(2));
-  }
-  imu->gyro_bias.x = sum.x / samples;
-  imu->gyro_bias.y = sum.y / samples;
-  imu->gyro_bias.z = sum.z / samples;
-  ESP_LOGI(TAG, "gyro bias: %.3f %.3f %.3f dps", imu->gyro_bias.x,
-           imu->gyro_bias.y, imu->gyro_bias.z);
-  return ESP_OK;
-}
-
-esp_err_t icm20602_calibrate_accel(icm20602_t *imu, int samples) {
-  vec3f_t sum = {0, 0, 0};
   imu->accel_bias = (vec3f_t){0, 0, 0};
+
   for (int i = 0; i < samples; i++) {
     esp_err_t err = icm20602_read(imu);
     if (err != ESP_OK)
       return err;
-    sum.x += imu->accel.x;
-    sum.y += imu->accel.y;
-    sum.z += imu->accel.z;
+
+    sum_g.x += imu->gyro.x;
+    sum_g.y += imu->gyro.y;
+    sum_g.z += imu->gyro.z;
+
+    sum_a.x += imu->accel.x;
+    sum_a.y += imu->accel.y;
+    sum_a.z += imu->accel.z;
+
     vTaskDelay(pdMS_TO_TICKS(2));
   }
-  imu->accel_bias.x = sum.x / samples;
-  imu->accel_bias.y = sum.y / samples;
-  imu->accel_bias.z = sum.z / samples;
-  ESP_LOGI(TAG, "accel bias: %.3f %.3f %.3f dps", imu->accel_bias.x,
-           imu->accel_bias.y, imu->accel_bias.z);
+
+  imu->gyro_bias.x = sum_g.x / samples;
+  imu->gyro_bias.y = sum_g.y / samples;
+  imu->gyro_bias.z = sum_g.z / samples;
+
+  float az_avg = sum_a.z / samples;
+  imu->accel_bias.x = sum_a.x / samples;
+  imu->accel_bias.y = sum_a.y / samples;
+  imu->accel_bias.z = (az_avg >= 0.0f) ? (az_avg - 1.0f) : (az_avg + 1.0f);
+
+  ESP_LOGI(TAG, "gyro bias: %.3f %.3f %.3f dps | accel bias: %.3f %.3f %.3f g",
+           imu->gyro_bias.x, imu->gyro_bias.y, imu->gyro_bias.z,
+           imu->accel_bias.x, imu->accel_bias.y, imu->accel_bias.z);
   return ESP_OK;
 }

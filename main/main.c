@@ -51,7 +51,8 @@ static const char *TAG = "fc";
 /* ------------------------------------------------------------------ */
 /*  Gói tin: PHẢI khớp struct bên tay cầm                              */
 /* ------------------------------------------------------------------ */
-typedef struct __attribute__((packed)) {
+typedef struct __attribute__((packed))
+{
   uint16_t trucX; /* Roll  */
   uint16_t trucY; /* Pitch */
   uint16_t trucZ; /* Yaw   */
@@ -65,7 +66,8 @@ typedef struct __attribute__((packed)) {
   uint16_t chinhtocdoquat; /* Throttle */
 } rc_packet_t;
 
-typedef struct __attribute__((packed)) {
+typedef struct __attribute__((packed))
+{
   int32_t lat;
   int32_t lon;
   float x; /* Roll (deg) */
@@ -88,7 +90,8 @@ _Static_assert(sizeof(telem_packet_t) == 32,
 #define RC_THROTTLE_MIN 1000.0f
 #define RC_THROTTLE_MAX 1800.0f
 
-typedef struct {
+typedef struct
+{
   rc_packet_t pkt;
   int64_t t_us;
 } rc_stamped_t;
@@ -103,16 +106,18 @@ static const uint8_t
 #define LOOP_PERIOD_US (1000000 / LOOP_HZ)
 #define RC_TIMEOUT_US 1000000
 #define MOTOR_IDLE_US 1050
-#define MAX_ANGLE_DEG 30.0f
+#define MAX_ANGLE_DEG 10.0f
 #define MAX_RATE_DPS 400.0f
 #define MAX_YAW_RATE_DPS 200.0f
 #define MAG_CALIB_ON_BOOT 0
-#define ESC_CALIB_ON_BOOT                                                      \
+#define IMU_CALIB_ON_BOOT 0
+#define ESC_CALIB_ON_BOOT \
   0 /* Đặt 1 để calib ESC bằng tay cầm (THÁO CÁNH QUẠT!), xong đặt lại 0 */
 // #define ESC_CALIB_ON_BOOT 0 /* Đặt 1 để calib ESC bằng tay cầm (THÁO CÁNH
 // QUẠT!), xong đặt lại 0 */
 
-static inline float clampf(float v, float lo, float hi) {
+static inline float clampf(float v, float lo, float hi)
+{
   return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
@@ -138,9 +143,9 @@ static icm20602_t imu;
 static qmc5883_handle_t mag;
 static nrf24_t nrf;
 
-static QueueHandle_t q_rc;    /* Mailbox (len 1): rc_stamped_t */
-static QueueHandle_t q_mag;   /* Mailbox (len 1): qmc5883_t */
-static QueueHandle_t q_telem; /* FIFO (len 4): telem_packet_t -> monitor_task */
+static QueueHandle_t q_rc;             /* Mailbox (len 1): rc_stamped_t */
+static QueueHandle_t q_mag;            /* Mailbox (len 1): qmc5883_t */
+static QueueHandle_t q_telem;          /* FIFO (len 4): telem_packet_t -> monitor_task */
 static SemaphoreHandle_t xMutex_SPI;   /* Bảo vệ SPI2 (ICM20602 + nRF24L01) */
 static SemaphoreHandle_t xMutex_I2C;   /* Bảo vệ I2C0 (QMC5883) */
 static SemaphoreHandle_t xSem_NRF_IRQ; /* Binary Semaphore từ ngắt IRQ nRF24 */
@@ -177,31 +182,40 @@ throttle_to_us(uint16_t raw) /* MOTOR_US_MIN..MOTOR_US_MAX */
 /* ------------------------------------------------------------------ */
 /*  Software Timer Callbacks                                           */
 /* ------------------------------------------------------------------ */
-static void failsafe_timer_cb(TimerHandle_t xTimer) {
+static void failsafe_timer_cb(TimerHandle_t xTimer)
+{
   /* Chỉ ngắt BIT_RC_CONNECTED và bật BIT_FAILSAFE; không tắt BIT_ARMED ngay
    * để control_task tự hạ ga từ từ và vẫn giữ thăng bằng PID khi hạ cánh. */
   xEventGroupClearBits(xEvent_Status, BIT_RC_CONNECTED);
   xEventGroupSetBits(xEvent_Status, BIT_FAILSAFE);
 }
 
-static void led_timer_cb(TimerHandle_t xTimer) {
+static void led_timer_cb(TimerHandle_t xTimer)
+{
   static uint8_t tick_cnt = 0;
   static bool led_on = false;
 
   EventBits_t bits = xEventGroupGetBits(xEvent_Status);
   tick_cnt++;
 
-  if (bits & BIT_FAILSAFE) {
+  if (bits & BIT_FAILSAFE)
+  {
     led_on = !led_on; /* Failsafe: nháy nhanh (100ms) */
-  } else if (bits & BIT_ARMED) {
+  }
+  else if (bits & BIT_ARMED)
+  {
     led_on = true; /* Armed: sáng tĩnh */
-  } else {
-    if ((tick_cnt % 5) == 0) { /* Disarm: nháy chậm (500ms) */
+  }
+  else
+  {
+    if ((tick_cnt % 5) == 0)
+    { /* Disarm: nháy chậm (500ms) */
       led_on = !led_on;
     }
   }
 
-  if (PIN_STATUS_LED != GPIO_NUM_NC) {
+  if (PIN_STATUS_LED != GPIO_NUM_NC)
+  {
     gpio_set_level(PIN_STATUS_LED, led_on ? 1 : 0);
   }
 }
@@ -211,19 +225,22 @@ static void led_timer_cb(TimerHandle_t xTimer) {
 /* ------------------------------------------------------------------ */
 static bool IRAM_ATTR on_loop_alarm(gptimer_handle_t t,
                                     const gptimer_alarm_event_data_t *e,
-                                    void *ctx) {
+                                    void *ctx)
+{
   BaseType_t hp = pdFALSE;
   vTaskNotifyGiveFromISR(h_ctrl, &hp);
   return hp == pdTRUE;
 }
 
-static void IRAM_ATTR on_nrf_irq_isr(void *arg) {
+static void IRAM_ATTR on_nrf_irq_isr(void *arg)
+{
   BaseType_t hp = pdFALSE;
   xSemaphoreGiveFromISR(xSem_NRF_IRQ, &hp);
   portYIELD_FROM_ISR(hp);
 }
 
-static inline float wrap_180(float deg) {
+static inline float wrap_180(float deg)
+{
   while (deg > 180.0f)
     deg -= 360.0f;
   while (deg < -180.0f)
@@ -231,14 +248,16 @@ static inline float wrap_180(float deg) {
   return deg;
 }
 
-static inline float angle_diff(float target, float current) {
+static inline float angle_diff(float target, float current)
+{
   return wrap_180(target - current);
 }
 
 /* ------------------------------------------------------------------ */
 /*  Control task 400Hz (Priority 5 - Cao nhất)                         */
 /* ------------------------------------------------------------------ */
-static void control_task(void *arg) {
+static void control_task(void *arg)
+{
   int64_t t_prev = esp_timer_get_time();
   bool armed = false;
   bool prev_armed = false;
@@ -251,7 +270,8 @@ static void control_task(void *arg) {
   bool yaw_mag_init = false;
   float thr = MOTOR_US_MIN; /* Giữ mức ga cuối để hạ dần khi Failsafe */
 
-  while (1) {
+  while (1)
+  {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     int64_t now = esp_timer_get_time();
     float dt = (now - t_prev) * 1e-6f;
@@ -261,15 +281,16 @@ static void control_task(void *arg) {
 
     /* Chiếm xMutex_SPI đọc IMU rồi trả ngay */
     esp_err_t imu_err = ESP_FAIL;
-    if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(5)) == pdTRUE) {
+    if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(5)) == pdTRUE)
+    {
       imu_err = icm20602_read(&imu);
       xSemaphoreGive(xMutex_SPI);
     }
-    if (imu_err != ESP_OK) {
+    if (imu_err != ESP_OK)
+    {
       continue; /* Bỏ qua mẫu lỗi/trễ SPI, không đột ngột ngắt motor giữa chừng
                  */
     }
-
     /* ---- Attitude: Kalman 1D (kalman.c của bạn) ---- */
     float ax = imu.accel.x, ay = imu.accel.y, az = imu.accel.z;
     float roll_acc = atan2f(ay, sqrtf(ax * ax + az * az)) * 57.29578f;
@@ -293,7 +314,8 @@ static void control_task(void *arg) {
     yaw = wrap_180(yaw + imu.gyro.z * dt);
     qmc5883_data_t mag_d;
     if (xQueuePeek(q_mag, &mag_d, 0) == pdTRUE && !mag_d.overflow &&
-        (fabsf(mag_d.x) + fabsf(mag_d.y)) > 1e-3f) {
+        (fabsf(mag_d.x) + fabsf(mag_d.y)) > 1e-3f)
+    {
       float r_rad = KalmanAngleRoll * 0.01745329f;
       float p_rad = KalmanAnglePitch * 0.01745329f;
       float cos_r = cosf(r_rad), sin_r = sinf(r_rad);
@@ -303,12 +325,15 @@ static void control_task(void *arg) {
       float yh = mag_d.y * cos_r - mag_d.z * sin_r;
       float heading = atan2f(-yh, xh) * 57.29578f;
 
-      if (!yaw_mag_init) {
+      if (!yaw_mag_init)
+      {
         heading_lpf = heading;
         yaw = heading;
         target_yaw = heading;
         yaw_mag_init = true;
-      } else {
+      }
+      else
+      {
         heading_lpf =
             wrap_180(heading_lpf + 0.1f * angle_diff(heading, heading_lpf));
         yaw = wrap_180(yaw + 0.01f * angle_diff(heading_lpf, yaw));
@@ -322,39 +347,54 @@ static void control_task(void *arg) {
                  (xQueuePeek(q_rc, &rc, 0) == pdTRUE) &&
                  ((now - rc.t_us) < RC_TIMEOUT_US);
 
-    if (!rc_ok) {
+    if (!rc_ok)
+    {
       /* Mất sóng khi đang bay: vẫn giữ armed + PID cân bằng và hạ ga từ từ */
-      if (armed) {
-        if (thr > 1200.0f) {
+      if (armed)
+      {
+        if (thr > 1200.0f)
+        {
           thr -= 12.5f * dt; /* Tương đương giảm ~5 us mỗi 400 ms */
-        } else {
+        }
+        else
+        {
           thr -= 40.0f *
                  dt; /* Dưới 1200 us hạ nhanh hơn để ngắt hẳn khi chạm đất */
         }
-        if (thr < MOTOR_IDLE_US) {
+        if (thr < MOTOR_IDLE_US)
+        {
           thr = MOTOR_US_MIN;
           armed = false;
         }
-      } else {
+      }
+      else
+      {
         thr = MOTOR_US_MIN;
       }
-    } else {
+    }
+    else
+    {
       thr = throttle_to_us(rc.pkt.chinhtocdoquat);
       bool can_arm = (status & BIT_IMU_OK) && (status & BIT_RC_CONNECTED) &&
                      !(status & BIT_FAILSAFE);
-      if (can_arm && thr > MOTOR_IDLE_US) {
-        if (!armed) {
+      if (can_arm && thr > MOTOR_IDLE_US)
+      {
+        if (!armed)
+        {
           armed = true;
           PID_Reset(&rate_roll);
           PID_Reset(&rate_pitch);
           PID_Reset(&rate_yaw);
         }
-      } else {
+      }
+      else
+      {
         armed = false;
       }
     }
 
-    if (armed != prev_armed) {
+    if (armed != prev_armed)
+    {
       if (armed)
         xEventGroupSetBits(xEvent_Status, BIT_ARMED);
       else
@@ -363,8 +403,15 @@ static void control_task(void *arg) {
     }
     g_armed = armed;
 
+    float sr = rc_ok ? stick_norm(rc.pkt.trucX) : 0.0f;
+    float sp = rc_ok ? stick_norm(rc.pkt.trucY) : 0.0f;
+    float sy = rc_ok ? stick_norm(rc.pkt.trucZ) : 0.0f;
+    float target_roll = -sr * MAX_ANGLE_DEG;
+    float target_pitch = -sp * MAX_ANGLE_DEG;
+
     /* Đẩy telemetry về monitor_task ở tần suất 20 Hz (non-blocking) */
-    if (++telem_div >= 20) {
+    if (++telem_div >= 20)
+    {
       telem_div = 0;
       telem_packet_t tm = {
           .lat = 0,
@@ -372,33 +419,26 @@ static void control_task(void *arg) {
           .x = KalmanAngleRoll,
           .y = KalmanAnglePitch,
           .alt = 0.0f,
-          .target_x = armed ? 1.0f : 0.0f,
-          .target_y = 0.0f,
+          .target_x = target_roll,
+          .target_y = target_pitch,
           .battery = 0.0f,
       };
       xQueueSend(q_telem, &tm, 0);
     }
 
-    if (!armed) {
-      target_yaw = yaw;
-      motor_pwm_stop_all();
-      continue;
-    }
-
     /* ---- Cascade PID (Angle P -> Rate PID cho cả Roll, Pitch, Yaw) ---- */
-    float sr = rc_ok ? stick_norm(rc.pkt.trucX) : 0.0f;
-    float sp = rc_ok ? stick_norm(rc.pkt.trucY) : 0.0f;
-    float sy = rc_ok ? stick_norm(rc.pkt.trucZ) : 0.0f;
+    float roll_rate_sp = ANGLE_KP * (target_roll - KalmanAngleRoll);
+    float pitch_rate_sp = ANGLE_KP * (target_pitch - KalmanAnglePitch);
 
-    float roll_rate_sp = ANGLE_KP * (sr * MAX_ANGLE_DEG - KalmanAngleRoll);
-    float pitch_rate_sp = ANGLE_KP * (sp * MAX_ANGLE_DEG - KalmanAnglePitch);
-
-    if (thr > MOTOR_IDLE_US) {
+    if (thr > MOTOR_IDLE_US)
+    {
       if (fabsf(sy) > 0.1f) /* deadzone ~10% (45..55 trên thang 0..100) */
       {
         target_yaw = wrap_180(target_yaw + sy * 60.0f * dt);
       }
-    } else {
+    }
+    else
+    {
       target_yaw = yaw;
     }
     float yaw_rate_sp = ANGLE_KP * angle_diff(target_yaw, yaw);
@@ -407,7 +447,8 @@ static void control_task(void *arg) {
     if (yaw_rate_sp < -MAX_YAW_RATE_DPS)
       yaw_rate_sp = -MAX_YAW_RATE_DPS;
 
-    if (thr < MOTOR_IDLE_US + 20) { /* throttle thấp: không tích I */
+    if (!armed || thr < MOTOR_IDLE_US + 20)
+    { /* Disarm / throttle thấp: reset PID liên tục cho thành phần I = 0 */
       PID_Reset(&rate_roll);
       PID_Reset(&rate_pitch);
       PID_Reset(&rate_yaw);
@@ -434,65 +475,92 @@ static void control_task(void *arg) {
     static uint8_t log_cnt = 0;
 
     uint16_t out[MOTOR_COUNT];
-    for (int i = 0; i < MOTOR_COUNT; i++) {
-      if (m[i] < MOTOR_IDLE_US)
-        m[i] = 1000; /* Dừng motor khi throttle < 1050 */
-      if (m[i] > MOTOR_US_MAX)
-        m[i] = MOTOR_US_MAX;
-      out[i] = (uint16_t)m[i];
-    }
-    if (thr < MOTOR_IDLE_US) {
+    if (!armed || thr <= MOTOR_IDLE_US)
+    {
       for (int i = 0; i < MOTOR_COUNT; i++)
-        out[i] = 1000; /* Dừng motor khi throttle < 1050 */
+        out[i] = 1000; /* Tắt motor khi disarm hoặc ga <= 1050 */
+    }
+    else
+    {
+      for (int i = 0; i < MOTOR_COUNT; i++)
+      {
+        if (m[i] < MOTOR_IDLE_US)
+          m[i] = MOTOR_IDLE_US; /* Đang bay: giữ tối thiểu idle, không tắt cánh giữa chừng */
+        if (m[i] > MOTOR_US_MAX)
+          m[i] = MOTOR_US_MAX;
+        out[i] = (uint16_t)m[i];
+      }
     }
     motor_pwm_write_all_us(out);
-    if (++log_cnt >= 40) { /* 400 Hz / 40 = 10 Hz */
-      log_cnt = 0;
-      ESP_LOGI(TAG, "MOTOR: %u %u %u %u", out[0], out[1], out[2], out[3]);
-    }
+    // if (++log_cnt >= 40)
+    // { /* 10 Hz */
+    //   log_cnt = 0;
+    //   ESP_LOGI(TAG, "rc:%d arm:%d thr:%.0f M:%u %u %u %u",
+    //            rc_ok, armed, thr, out[0], out[1], out[2], out[3]);
+    // }
   }
 }
 
 /* ------------------------------------------------------------------ */
 /*  nRF24 RX task (Priority 4 - Event-driven qua xSem_NRF_IRQ)         */
 /* ------------------------------------------------------------------ */
-static void nrf_task(void *arg) {
-  uint32_t rx_log_div = 0;
+static void nrf_task(void *arg)
+{
+  telem_packet_t tm = {0};
+  if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(10)) == pdTRUE)
+  {
+    nrf24_write_ack_payload(&nrf, 0, (uint8_t *)&tm, sizeof(tm));
+    xSemaphoreGive(xMutex_SPI);
+  }
 
-  while (1) {
-    /* Chờ Binary Semaphore từ ISR IRQ (timeout 50ms dự phòng nếu sót cạnh ngắt)
-     */
-    xSemaphoreTake(xSem_NRF_IRQ, pdMS_TO_TICKS(50));
+  while (1)
+  {
+    /* Chờ Binary Semaphore từ ISR IRQ (2ms nếu không nối IRQ, 20ms dự phòng nếu có IRQ) */
+    xSemaphoreTake(xSem_NRF_IRQ,
+                   (PIN_NRF_IRQ != GPIO_NUM_NC) ? pdMS_TO_TICKS(20)
+                                                : pdMS_TO_TICKS(2));
 
     bool got_valid_rc = false;
     rc_stamped_t rc = {0};
 
-    /* Nguyên tắc vàng: chiếm xMutex_SPI chỉ để đọc FIFO rồi trả ngay.
+    /* Nguyên tắc vàng: chiếm xMutex_SPI chỉ để đọc/ghi FIFO rồi trả ngay.
      * Giới hạn tối đa 8 gói/lần để không giữ CPU quá lâu gây Task Watchdog. */
-    if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(5)) == pdTRUE) {
+    if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(5)) == pdTRUE)
+    {
       int max_pkts = 8;
-      while (max_pkts-- > 0 && nrf24_available(&nrf)) {
-        nrf24_read(&nrf, (uint8_t *)&rc.pkt, sizeof(rc_packet_t));
-        rc.t_us = esp_timer_get_time();
-        xQueueOverwrite(q_rc, &rc);
-        got_valid_rc = true;
+      while (max_pkts-- > 0 && nrf24_available(&nrf))
+      {
+        uint8_t len = nrf24_get_payload_size(&nrf);
+        if (len == sizeof(rc_packet_t))
+        {
+          nrf24_read(&nrf, (uint8_t *)&rc.pkt, len);
+          rc.t_us = esp_timer_get_time();
+          xQueueOverwrite(q_rc, &rc);
+          got_valid_rc = true;
+
+          tm.x = g_roll_deg;
+          tm.y = g_pitch_deg;
+          tm.target_x = g_armed ? 1.0f : 0.0f;
+          nrf24_write_ack_payload(&nrf, 0, (uint8_t *)&tm, sizeof(tm));
+        }
+        else if (len > 0)
+        {
+          uint8_t dump[32];
+          nrf24_read(&nrf, dump, len); /* sai kích thước -> bỏ */
+        }
       }
       xSemaphoreGive(xMutex_SPI);
     }
 
-    if (got_valid_rc) {
+    if (got_valid_rc)
+    {
       xTimerReset(xTimer_Failsafe, 0);
       EventBits_t bits = xEventGroupGetBits(xEvent_Status);
-      if ((bits & BIT_FAILSAFE) || !(bits & BIT_RC_CONNECTED)) {
+      if ((bits & BIT_FAILSAFE) || !(bits & BIT_RC_CONNECTED))
+      {
         xEventGroupClearBits(xEvent_Status, BIT_FAILSAFE);
         xEventGroupSetBits(xEvent_Status, BIT_RC_CONNECTED);
       }
-      // if ((++rx_log_div % 10) == 1)
-      // {
-      //   ESP_LOGI(TAG, "RC RX: X=%u Y=%u Z=%u Thr=%u Arm=%u Nut1=%u",
-      //            rc.pkt.trucX, rc.pkt.trucY, rc.pkt.trucZ,
-      //            rc.pkt.chinhtocdoquat, rc.pkt.batquathut, rc.pkt.nut1);
-      // }
     }
   }
 }
@@ -500,11 +568,15 @@ static void nrf_task(void *arg) {
 /* ------------------------------------------------------------------ */
 /*  Mag task 50Hz (Priority 2 - bảo vệ I2C bằng xMutex_I2C)            */
 /* ------------------------------------------------------------------ */
-static void mag_task(void *arg) {
+static void mag_task(void *arg)
+{
   qmc5883_data_t mag_data = {0};
-  while (1) {
-    if (xSemaphoreTake(xMutex_I2C, pdMS_TO_TICKS(10)) == pdTRUE) {
-      if (qmc5883_read(mag, &mag_data) == ESP_OK) {
+  while (1)
+  {
+    if (xSemaphoreTake(xMutex_I2C, pdMS_TO_TICKS(10)) == pdTRUE)
+    {
+      if (qmc5883_read(mag, &mag_data) == ESP_OK)
+      {
         xQueueOverwrite(q_mag, &mag_data);
         // ESP_LOGI(TAG, "Mag: X=%.1f Y=%.1f Z=%.1f", mag_data.x, mag_data.y,
         // mag_data.z);
@@ -518,29 +590,34 @@ static void mag_task(void *arg) {
 /* ------------------------------------------------------------------ */
 /*  System Monitor task 5Hz (Priority 1 - Thấp nhất)                   */
 /* ------------------------------------------------------------------ */
-static void monitor_task(void *arg) {
+static void monitor_task(void *arg)
+{
   telem_packet_t tm = {0};
   qmc5883_data_t m = {0};
   uint8_t log_div = 0;
 
-  while (1) {
+  while (1)
+  {
     /* Rút hết các mẫu mới nhất từ q_telem */
-    while (xQueueReceive(q_telem, &tm, 0) == pdTRUE) {
+    while (xQueueReceive(q_telem, &tm, 0) == pdTRUE)
+    {
     }
     xQueuePeek(q_mag, &m, 0);
 
     if (++log_div >=
-        5) { /* In log mỗi 1 giây (5 x 200ms) để không nghẽn UART */
+        5)
+    { /* In log mỗi 1 giây (5 x 200ms) để không nghẽn UART */
       log_div = 0;
       EventBits_t bits = xEventGroupGetBits(xEvent_Status);
       float heading = atan2f(m.y, m.x) * 57.29578f;
       if (heading < 0)
         heading += 360.0f;
 
-      ESP_LOGI(TAG, "STAT[IMU:%d RC:%d ARM:%d FS:%d] R:%.1f P:%.1f Hdg:%.1f",
+      ESP_LOGI(TAG,
+               "STAT[IMU:%d RC:%d ARM:%d FS:%d] R:%.1f P:%.1f TR:%.1f TP:%.1f Hdg:%.1f",
                !!(bits & BIT_IMU_OK), !!(bits & BIT_RC_CONNECTED),
                !!(bits & BIT_ARMED), !!(bits & BIT_FAILSAFE), tm.x, tm.y,
-               heading);
+               tm.target_x, tm.target_y, heading);
     }
     vTaskDelay(pdMS_TO_TICKS(200));
   }
@@ -549,7 +626,8 @@ static void monitor_task(void *arg) {
 /* ------------------------------------------------------------------ */
 /*  Calib ESC bằng throttle tay cầm (Passthrough 1000..2000 us)        */
 /* ------------------------------------------------------------------ */
-static void __attribute__((unused)) esc_calibrate_by_rc(void) {
+static void __attribute__((unused)) esc_calibrate_by_rc(void)
+{
   ESP_LOGW(TAG, "=== CHE DO CALIB ESC BANG TAY CAM (THAO HET CANH QUAT!) ===");
   ESP_LOGI(TAG, "1. Keo ga tay cam len MAX (2000) -> 2. Cam pin ESC -> nghe "
                 "bip-bip -> 3. Keo ga ve MIN (1000)");
@@ -558,8 +636,10 @@ static void __attribute__((unused)) esc_calibrate_by_rc(void) {
   uint16_t cur_us = MOTOR_US_MIN;
   uint32_t log_div = 0;
 
-  while (1) {
-    while (nrf24_available(&nrf)) {
+  while (1)
+  {
+    while (nrf24_available(&nrf))
+    {
       nrf24_read(&nrf, (uint8_t *)&pkt, sizeof(rc_packet_t));
       cur_us = (uint16_t)throttle_to_us(pkt.chinhtocdoquat);
     }
@@ -578,7 +658,8 @@ static void __attribute__((unused)) esc_calibrate_by_rc(void) {
 }
 
 /* ------------------------------------------------------------------ */
-void app_main(void) {
+void app_main(void)
+{
   i2c_master_bus_handle_t i2c;
   i2c_master_bus_config_t i2c_cfg = {
       .clk_source = I2C_CLK_SRC_DEFAULT,
@@ -616,7 +697,8 @@ void app_main(void) {
                                          PIN_MOTOR4};
   ESP_ERROR_CHECK(motor_pwm_init(mpins));
 
-  if (PIN_STATUS_LED != GPIO_NUM_NC) {
+  if (PIN_STATUS_LED != GPIO_NUM_NC)
+  {
     gpio_config_t led_cfg = {
         .pin_bit_mask =
             (1ULL << (uint32_t)(PIN_STATUS_LED >= 0 ? PIN_STATUS_LED : 0)),
@@ -629,7 +711,6 @@ void app_main(void) {
   ESP_ERROR_CHECK(icm20602_init(&imu, SPI2_HOST, PIN_IMU_CS));
   ESP_ERROR_CHECK(nrf24_init(&nrf, SPI2_HOST, PIN_NRF_CSN, PIN_NRF_CE));
   nrf24_open_reading_pipe(&nrf, 0, NRF_ADDR);
-  nrf24_set_payload_size(&nrf, 0, sizeof(rc_packet_t));
   nrf24_start_listening(&nrf);
 
   /* Khởi tạo PID bằng thư viện pid_controller.c */
@@ -658,12 +739,16 @@ void app_main(void) {
                             NULL, led_timer_cb);
   configASSERT(xMutex_SPI && xMutex_I2C && xSem_NRF_IRQ && xEvent_Status &&
                q_rc && q_mag && q_telem && xTimer_Failsafe && xTimer_LED);
-
-  ESP_LOGI(TAG, "Giữ drone đứng yên - calib gyro...");
-  ESP_ERROR_CHECK(icm20602_calibrate_gyro(&imu, 500));
+#if IMU_CALIB_ON_BOOT
+  ESP_LOGI(TAG, "Giữ drone đứng yên nằm phẳng - calib gyro & accel...");
+  ESP_ERROR_CHECK(icm20602_calibrate(&imu, 500));
+#else
+  imu.gyro_bias = (vec3f_t){0.208f, -1.660f, 1.348f};
+  imu.accel_bias = (vec3f_t){0.029f, -0.036f, -0.034f};
+#endif
   xEventGroupSetBits(xEvent_Status, BIT_IMU_OK);
-
-  if (PIN_NRF_IRQ != GPIO_NUM_NC) {
+  if (PIN_NRF_IRQ != GPIO_NUM_NC)
+  {
     gpio_config_t irq_cfg = {
         .pin_bit_mask =
             (1ULL << (uint32_t)(PIN_NRF_IRQ >= 0 ? PIN_NRF_IRQ : 0)),
@@ -682,7 +767,8 @@ void app_main(void) {
   xTaskCreate(nrf_task, "nrf", 3072, NULL, 4, NULL);
   xTaskCreate(control_task, "ctrl", 4096, NULL, 5, &h_ctrl);
 
-  if (h_ctrl != NULL) {
+  if (h_ctrl != NULL)
+  {
     gptimer_handle_t timer;
     gptimer_config_t tcfg = {
         .clk_src = GPTIMER_CLK_SRC_DEFAULT,

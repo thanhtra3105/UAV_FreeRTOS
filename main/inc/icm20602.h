@@ -24,5 +24,5 @@ esp_err_t icm20602_init(icm20602_t *imu, spi_host_device_t host, gpio_num_t cs);
 /* Đọc 14 byte burst: accel + temp + gyro. Gọi từ task 400Hz. */
 esp_err_t icm20602_read(icm20602_t *imu);
 
-/* Giữ drone đứng yên, lấy trung bình để tìm gyro bias. */
-esp_err_t icm20602_calibrate_gyro(icm20602_t *imu, int samples);
+/* Đặt drone đứng yên nằm phẳng, lấy trung bình để tìm gyro bias và accel bias. */
+esp_err_t icm20602_calibrate(icm20602_t *imu, int samples);
