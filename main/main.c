@@ -59,8 +59,8 @@ typedef struct __attribute__((packed)) {
   uint8_t phai;
   uint8_t len;
   uint8_t xuong;
-  uint8_t batquathut; /* Công tắc ARM (0 = Disarm, != 0 = Arm) */
-  uint8_t nut1;       /* 0 = Angle mode, != 0 = Acro mode */
+  uint8_t batquathut;
+  uint8_t nut1; /* 0 = Angle mode, != 0 = Acro mode */
   uint8_t nut2;
   uint16_t chinhtocdoquat; /* Throttle */
 } rc_packet_t;
@@ -178,7 +178,9 @@ throttle_to_us(uint16_t raw) /* MOTOR_US_MIN..MOTOR_US_MAX */
 /*  Software Timer Callbacks                                           */
 /* ------------------------------------------------------------------ */
 static void failsafe_timer_cb(TimerHandle_t xTimer) {
-  xEventGroupClearBits(xEvent_Status, BIT_RC_CONNECTED | BIT_ARMED);
+  /* Chỉ ngắt BIT_RC_CONNECTED và bật BIT_FAILSAFE; không tắt BIT_ARMED ngay
+   * để control_task tự hạ ga từ từ và vẫn giữ thăng bằng PID khi hạ cánh. */
+  xEventGroupClearBits(xEvent_Status, BIT_RC_CONNECTED);
   xEventGroupSetBits(xEvent_Status, BIT_FAILSAFE);
 }
 
@@ -240,7 +242,6 @@ static void control_task(void *arg) {
   int64_t t_prev = esp_timer_get_time();
   bool armed = false;
   bool prev_armed = false;
-  uint8_t prev_arm_flag = 0;
   uint8_t telem_div = 0;
 
   /* Yaw estimation (Gyro + QMC5883 Complementary Filter) */
@@ -248,6 +249,7 @@ static void control_task(void *arg) {
   float heading_lpf = 0.0f;
   float target_yaw = 0.0f;
   bool yaw_mag_init = false;
+  float thr = MOTOR_US_MIN; /* Giữ mức ga cuối để hạ dần khi Failsafe */
 
   while (1) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -320,30 +322,35 @@ static void control_task(void *arg) {
                  (xQueuePeek(q_rc, &rc, 0) == pdTRUE) &&
                  ((now - rc.t_us) < RC_TIMEOUT_US);
 
-    float thr = rc_ok ? throttle_to_us(rc.pkt.chinhtocdoquat) : MOTOR_US_MIN;
-    // ESP_LOGI(TAG, "thr=%f", (float)thr);
     if (!rc_ok) {
-      armed = false;
+      /* Mất sóng khi đang bay: vẫn giữ armed + PID cân bằng và hạ ga từ từ */
+      if (armed) {
+        if (thr > 1200.0f) {
+          thr -= 12.5f * dt; /* Tương đương giảm ~5 us mỗi 400 ms */
+        } else {
+          thr -= 40.0f *
+                 dt; /* Dưới 1200 us hạ nhanh hơn để ngắt hẳn khi chạm đất */
+        }
+        if (thr < MOTOR_IDLE_US) {
+          thr = MOTOR_US_MIN;
+          armed = false;
+        }
+      } else {
+        thr = MOTOR_US_MIN;
+      }
     } else {
-      uint8_t arm_flag = (rc.pkt.batquathut != 0) ? 1 : 0;
+      thr = throttle_to_us(rc.pkt.chinhtocdoquat);
       bool can_arm = (status & BIT_IMU_OK) && (status & BIT_RC_CONNECTED) &&
                      !(status & BIT_FAILSAFE);
-      if (!armed && can_arm && arm_flag && !prev_arm_flag &&
-          thr < MOTOR_IDLE_US) {
-        armed = true;
-        PID_Reset(&rate_roll);
-        PID_Reset(&rate_pitch);
-        PID_Reset(&rate_yaw);
-      }
-      if (!arm_flag)
+      if (can_arm && thr > MOTOR_IDLE_US) {
+        if (!armed) {
+          armed = true;
+          PID_Reset(&rate_roll);
+          PID_Reset(&rate_pitch);
+          PID_Reset(&rate_yaw);
+        }
+      } else {
         armed = false;
-      prev_arm_flag = arm_flag;
-    }
-
-    if (fabsf(KalmanAngleRoll) > 70.0f || fabsf(KalmanAnglePitch) > 70.0f) {
-      armed = false; /* crash guard */
-      if (!(status & BIT_FAILSAFE)) {
-        xEventGroupSetBits(xEvent_Status, BIT_FAILSAFE);
       }
     }
 
@@ -379,33 +386,26 @@ static void control_task(void *arg) {
     }
 
     /* ---- Cascade PID (Angle P -> Rate PID cho cả Roll, Pitch, Yaw) ---- */
-    float sr = stick_norm(rc.pkt.trucX);
-    float sp = stick_norm(rc.pkt.trucY);
-    float sy = stick_norm(rc.pkt.trucZ);
+    float sr = rc_ok ? stick_norm(rc.pkt.trucX) : 0.0f;
+    float sp = rc_ok ? stick_norm(rc.pkt.trucY) : 0.0f;
+    float sy = rc_ok ? stick_norm(rc.pkt.trucZ) : 0.0f;
 
-    float roll_rate_sp, pitch_rate_sp, yaw_rate_sp;
-    if (rc.pkt.nut1 == 0) { /* Angle / Heading-hold mode */
-      roll_rate_sp = ANGLE_KP * (sr * MAX_ANGLE_DEG - KalmanAngleRoll);
-      pitch_rate_sp = ANGLE_KP * (sp * MAX_ANGLE_DEG - KalmanAnglePitch);
+    float roll_rate_sp = ANGLE_KP * (sr * MAX_ANGLE_DEG - KalmanAngleRoll);
+    float pitch_rate_sp = ANGLE_KP * (sp * MAX_ANGLE_DEG - KalmanAnglePitch);
 
-      if (thr > MOTOR_IDLE_US) {
-        if (fabsf(sy) > 0.1f) /* deadzone ~10% (45..55 trên thang 0..100) */
-        {
-          target_yaw = wrap_180(target_yaw + sy * 60.0f * dt);
-        }
-      } else {
-        target_yaw = yaw;
+    if (thr > MOTOR_IDLE_US) {
+      if (fabsf(sy) > 0.1f) /* deadzone ~10% (45..55 trên thang 0..100) */
+      {
+        target_yaw = wrap_180(target_yaw + sy * 60.0f * dt);
       }
-      yaw_rate_sp = ANGLE_KP * angle_diff(target_yaw, yaw);
-      if (yaw_rate_sp > MAX_YAW_RATE_DPS)
-        yaw_rate_sp = MAX_YAW_RATE_DPS;
-      if (yaw_rate_sp < -MAX_YAW_RATE_DPS)
-        yaw_rate_sp = -MAX_YAW_RATE_DPS;
-    } else { /* Acro mode */
-      roll_rate_sp = sr * MAX_RATE_DPS;
-      pitch_rate_sp = sp * MAX_RATE_DPS;
-      yaw_rate_sp = sy * MAX_YAW_RATE_DPS;
+    } else {
+      target_yaw = yaw;
     }
+    float yaw_rate_sp = ANGLE_KP * angle_diff(target_yaw, yaw);
+    if (yaw_rate_sp > MAX_YAW_RATE_DPS)
+      yaw_rate_sp = MAX_YAW_RATE_DPS;
+    if (yaw_rate_sp < -MAX_YAW_RATE_DPS)
+      yaw_rate_sp = -MAX_YAW_RATE_DPS;
 
     if (thr < MOTOR_IDLE_US + 20) { /* throttle thấp: không tích I */
       PID_Reset(&rate_roll);
@@ -413,10 +413,12 @@ static void control_task(void *arg) {
       PID_Reset(&rate_yaw);
     }
 
-    float u_roll = clampf(PID_Calculate(&rate_roll, roll_rate_sp - imu.gyro.x, dt),
-                          -PID_RATE_OUT_MAX, PID_RATE_OUT_MAX);
-    float u_pitch = clampf(PID_Calculate(&rate_pitch, pitch_rate_sp - imu.gyro.y, dt),
-                           -PID_RATE_OUT_MAX, PID_RATE_OUT_MAX);
+    float u_roll =
+        clampf(PID_Calculate(&rate_roll, roll_rate_sp - imu.gyro.x, dt),
+               -PID_RATE_OUT_MAX, PID_RATE_OUT_MAX);
+    float u_pitch =
+        clampf(PID_Calculate(&rate_pitch, pitch_rate_sp - imu.gyro.y, dt),
+               -PID_RATE_OUT_MAX, PID_RATE_OUT_MAX);
     float u_yaw = clampf(PID_Calculate(&rate_yaw, yaw_rate_sp - imu.gyro.z, dt),
                          -PID_RATE_OUT_MAX, PID_RATE_OUT_MAX);
     // float u_roll = 0.0f, u_pitch = 0.0f, u_yaw = 0.0f;
